@@ -52,6 +52,7 @@ import java.math.BigDecimal
 import java.time.Instant
 import java.util.Base64
 import java.util.Objects
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 
 class SolanaKit(
@@ -349,6 +350,9 @@ class SolanaKit(
 
         private fun httpClient(debug: Boolean, extraInterceptors: List<okhttp3.Interceptor> = emptyList()): OkHttpClient {
             val client = OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .hostnameVerifier(HostnameVerifier { hostname, session ->
                     return@HostnameVerifier true
                 })
