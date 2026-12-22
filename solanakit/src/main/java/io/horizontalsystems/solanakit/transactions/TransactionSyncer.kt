@@ -29,6 +29,7 @@ import io.horizontalsystems.solanakit.noderpc.endpoints.getSignaturesForAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import org.sol4k.Base58
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -265,6 +266,9 @@ class TransactionSyncer(
         val tokenAccounts = mutableSetOf<TokenAccount>()
         // mint -> (senderOwner, receiverOwner) among non-our entries, used to infer from/to
         val mintCounterparties = mutableMapOf<String, Pair<String?, String?>>()
+        // Every token account (any owner) touched by this transaction's token balances — used to
+        // recognize when a lamport-based counterparty is a token account rather than a wallet.
+        val tokenBalanceAccountKeys = mutableSetOf<String>()
 
         if (meta != null) {
             val postTokenBalances = meta.postTokenBalances ?: emptyList()
@@ -285,6 +289,11 @@ class TransactionSyncer(
                 val postAmount = postBalance?.uiTokenAmount?.amount?.toBigDecimalOrNull() ?: BigDecimal.ZERO
                 val preAmount = preBalance?.uiTokenAmount?.amount?.toBigDecimalOrNull() ?: BigDecimal.ZERO
                 val change = postAmount - preAmount
+
+                val accountIndex = postBalance?.accountIndex ?: preBalance?.accountIndex
+                if (accountIndex != null && accountIndex < accountKeys.size) {
+                    tokenBalanceAccountKeys.add(accountKeys[accountIndex])
+                }
 
                 if (owner != ourAddress) {
                     // Track counterparty for from/to inference: who decreased = sender, who increased = receiver
@@ -308,8 +317,7 @@ class TransactionSyncer(
                 tokenTransfers.add(FullTokenTransfer(tokenTransfer, placeholderMintAccount))
                 mintAddresses.add(mint)
 
-                val accountIndex = postBalance?.accountIndex ?: preBalance?.accountIndex ?: continue
-                if (accountIndex < accountKeys.size) {
+                if (accountIndex != null && accountIndex < accountKeys.size) {
                     tokenAccounts.add(TokenAccount(accountKeys[accountIndex], mint, BigDecimal.ZERO, decimals))
                 }
             }
@@ -326,9 +334,37 @@ class TransactionSyncer(
                     solTo = counterparty?.second
                 }
             }
+
+            // A lamport-based counterparty that is itself one of this transaction's token accounts
+            // is an implementation detail, not the wallet the user transacted with — typically the
+            // recipient's associated token account receiving rent for its own creation on a
+            // first-ever send. Swap it for the token transfer counterparty's OWNER when known.
+            if (tokenTransfers.isNotEmpty()) {
+                val primaryTransfer = tokenTransfers.first()
+                val counterparty = mintCounterparties[primaryTransfer.tokenTransfer.mintAddress]
+
+                val currentTo = solTo
+                if (!primaryTransfer.tokenTransfer.incoming && currentTo != null && currentTo in tokenBalanceAccountKeys) {
+                    counterparty?.second?.let { solTo = it }
+                }
+
+                val currentFrom = solFrom
+                if (primaryTransfer.tokenTransfer.incoming && currentFrom != null && currentFrom in tokenBalanceAccountKeys) {
+                    counterparty?.first?.let { solFrom = it }
+                }
+            }
         }
 
         val error = meta?.err?.toString()
+
+        // The INVOKED program of each top-level instruction (jsonParsed carries `programId` per
+        // instruction) — never accountKeys presence, which would also match transactions that
+        // merely reference a program (e.g. the wallet receiving the tail of someone else's Jupiter
+        // swap) and, with jsonParsed, lookup-table-loaded addresses. Matches the send-path
+        // derivation in SolanaKit.sendRawTransaction.
+        val instructions = response.transaction?.message?.instructions ?: emptyList()
+        val invokedProgramIds = instructions.mapNotNull { it.programId }
+        val swapMints = OneInchFusionProgram.swapMints(instructions.mapNotNull { it.invokedInstruction() })
 
         val transaction = Transaction(
             hash = signature,
@@ -338,7 +374,11 @@ class TransactionSyncer(
             to = solTo,
             amount = solAmount,
             error = error,
-            pending = false
+            pending = false,
+            programIds = KnownPrograms.recognized(invokedProgramIds),
+            createdTokenAccount = KnownPrograms.createsTokenAccount(invokedProgramIds),
+            swapSrcMint = swapMints?.srcMint,
+            swapDstMint = swapMints?.dstMint
         )
 
         return ParsedTransaction(
@@ -495,4 +535,18 @@ class TransactionSyncer(
             .build()
     }
 
+}
+
+// Only `partiallyDecoded` instructions carry accounts and data (see InstructionInfo); a `parsed`
+// one, or malformed base58 data, yields null and is simply not a candidate for pair decoding.
+private fun InstructionInfo.invokedInstruction(): InvokedInstruction? {
+    val programId = programId ?: return null
+    val accounts = accounts ?: return null
+    val data = data ?: return null
+    val decoded = try {
+        Base58.decode(data)
+    } catch (e: Exception) {
+        return null
+    }
+    return InvokedInstruction(programId, accounts, decoded)
 }

@@ -4,6 +4,7 @@ import com.solana.actions.Action
 import com.solana.core.Account
 import com.solana.core.PublicKey
 import com.solana.core.TransactionInstruction
+import io.horizontalsystems.solanakit.Signer
 import io.horizontalsystems.solanakit.SolanaKit
 import io.horizontalsystems.solanakit.core.TokenAccountManager
 import io.horizontalsystems.solanakit.database.transaction.TransactionStorage
@@ -19,10 +20,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.rx2.await
 import kotlinx.coroutines.withContext
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import org.sol4k.Constants.TOKEN_2022_PROGRAM_ID
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,6 +41,7 @@ class TransactionManager(
 ) {
 
     private val addressString = address.publicKey.toBase58()
+    private val token2022Sender = Token2022Sender(rpcEndpointUrl)
     private val _transactionsFlow = MutableStateFlow<List<FullTransaction>>(listOf())
     val transactionsFlow: StateFlow<List<FullTransaction>> = _transactionsFlow
 
@@ -85,16 +87,34 @@ class TransactionManager(
                     val existingTxHeader = existingTx.transaction
 
                     FullTransaction(
-                        transaction = Transaction(
-                            hash = syncedTxHeader.hash,
-                            timestamp = syncedTxHeader.timestamp,
+                        // Merge by COPYING the stored record: columns not named here (blockHash,
+                        // lastValidBlockHeight, base64Encoded, retryCount, and any future ones)
+                        // keep their stored values automatically, so a column can't be silently
+                        // reset to its default by an incomplete constructor call.
+                        transaction = existingTxHeader.copy(
+                            // Keep the stored timestamp when the confirmed record reports none
+                            // (blockTime can be null on a just-confirmed tx) — the pending row's
+                            // send-time value beats overwriting it with 0, which would jump the
+                            // row to 1970.
+                            timestamp = if (syncedTxHeader.timestamp != 0L) syncedTxHeader.timestamp else existingTxHeader.timestamp,
                             fee = syncedTxHeader.fee,
                             from = syncedTxHeader.from ?: existingTxHeader.from,
                             to = syncedTxHeader.to ?: existingTxHeader.to,
                             amount = syncedTxHeader.amount ?: existingTxHeader.amount,
                             error = syncedTxHeader.error,
                             pending = syncedTxHeader.pending,
-                            ),
+                            // Freshly derived tag wins (the stored one may predate the program
+                            // joining KnownPrograms); fall back to the stored value when the
+                            // sync derived none.
+                            programIds = syncedTxHeader.programIds ?: existingTxHeader.programIds,
+                            // Confirmed parse decides token-account rent; keep a pending/stored flag
+                            // only when the sync couldn't (null).
+                            createdTokenAccount = syncedTxHeader.createdTokenAccount ?: existingTxHeader.createdTokenAccount,
+                            // Same rule as programIds: the confirmed parse wins, the stored pair
+                            // (from the raw send-time parse) fills in when it derived none.
+                            swapSrcMint = syncedTxHeader.swapSrcMint ?: existingTxHeader.swapSrcMint,
+                            swapDstMint = syncedTxHeader.swapDstMint ?: existingTxHeader.swapDstMint,
+                        ),
                         tokenTransfers = syncedTx.tokenTransfers.ifEmpty {
                             for (tokenTransfer in existingTx.tokenTransfers) {
                                 existingMintAddresses.add(tokenTransfer.mintAccount.address)
@@ -119,6 +139,13 @@ class TransactionManager(
         _transactionsFlow.tryEmit(transactions)
     }
 
+    // Persists and emits a just-broadcast transaction (same as the sendSol/sendSpl tail), so an
+    // externally-built raw send (e.g. a Jupiter swap) appears in history immediately as pending.
+    fun registerPendingTransaction(fullTransaction: FullTransaction) {
+        storage.addTransactions(listOf(fullTransaction))
+        _transactionsFlow.tryEmit(listOf(fullTransaction))
+    }
+
     private fun hasSolTransfer(fullTransaction: FullTransaction, incoming: Boolean?): Boolean {
         val amount = fullTransaction.transaction.amount ?: return false
         val incoming = incoming ?: return true
@@ -129,7 +156,7 @@ class TransactionManager(
 
     private fun hasSplTransfer(mintAddress: String, tokenTransfers: List<FullTokenTransfer>, incoming: Boolean?): Boolean =
         tokenTransfers.any { fullTokenTransfer ->
-            if (fullTokenTransfer.mintAccount.address != mintAddress) return false
+            if (fullTokenTransfer.mintAccount.address != mintAddress) return@any false
             val incoming = incoming ?: return@any true
 
             fullTokenTransfer.tokenTransfer.incoming == incoming
@@ -158,7 +185,7 @@ class TransactionManager(
             amount = amount,
             instructions = priorityFeeInstructions(),
             recentBlockHash = blockhash
-        ).await()
+        )
 
         val fullTransaction = FullTransaction(
             Transaction(
@@ -188,25 +215,59 @@ class TransactionManager(
         return listOf(computeUnitLimit, computeUnitPrice)
     }
 
-    suspend fun sendSpl(mintAddress: Address, toAddress: Address, amount: Long, signerAccount: Account): FullTransaction {
+    suspend fun sendSpl(mintAddress: Address, toAddress: Address, amount: Long, signer: Signer): FullTransaction {
         val mintAddressString = mintAddress.publicKey.toBase58()
         val fullTokenAccount = tokenAccountManager.getFullTokenAccountByMintAddress(mintAddressString)
             ?: throw Exception("TokenAccount not found for $mintAddressString")
         val tokenAccount = fullTokenAccount.tokenAccount
         val mintAccount = fullTokenAccount.mintAccount
 
-        val (blockhash, lastValidBlockHeight) = getLatestBlockhash()
+        // A mint is Token-2022 when its account is owned by the Token-2022 program. The classic
+        // com.solana send path only handles classic SPL Token; Token-2022 goes through sol4k.
+        val isToken2022 = withContext(Dispatchers.IO) {
+            org.sol4k.Connection(rpcEndpointUrl)
+                .getAccountInfo(org.sol4k.PublicKey(mintAddressString))?.owner == TOKEN_2022_PROGRAM_ID
+        }
 
-        val (transactionHash, base64Trx) = rpcAction.sendSPLTokens(
-            mintAddress = mintAddress.publicKey,
-            fromPublicKey = PublicKey(tokenAccount.address),
-            destinationAddress = toAddress.publicKey,
-            amount = amount,
-            account = signerAccount,
-            allowUnfundedRecipient = true,
-            instructions = priorityFeeInstructions(),
-            recentBlockHash = blockhash
-        ).await()
+        val transactionHash: String
+        val base64Trx: String
+        val blockhash: String
+        val lastValidBlockHeight: Long
+
+        if (isToken2022) {
+            val result = withContext(Dispatchers.IO) {
+                token2022Sender.send(
+                    mint = org.sol4k.PublicKey(mintAddressString),
+                    walletAddress = signer.sol4kKeypair.publicKey,
+                    recipient = org.sol4k.PublicKey(toAddress.publicKey.toBase58()),
+                    amount = amount,
+                    decimals = tokenAccount.decimals,
+                    keypair = signer.sol4kKeypair,
+                )
+            }
+            transactionHash = result.transactionHash
+            base64Trx = result.base64Encoded
+            blockhash = result.blockhash
+            lastValidBlockHeight = result.lastValidBlockHeight
+        } else {
+            val (classicBlockhash, classicLastValidBlockHeight) = getLatestBlockhash()
+
+            val classicResult = rpcAction.sendSPLTokens(
+                mintAddress = mintAddress.publicKey,
+                fromPublicKey = PublicKey(tokenAccount.address),
+                destinationAddress = toAddress.publicKey,
+                amount = amount,
+                account = signer.account,
+                allowUnfundedRecipient = true,
+                instructions = priorityFeeInstructions(),
+                recentBlockHash = classicBlockhash
+            )
+
+            transactionHash = classicResult.first
+            base64Trx = classicResult.second
+            blockhash = classicBlockhash
+            lastValidBlockHeight = classicLastValidBlockHeight
+        }
 
         val fullTransaction = FullTransaction(
             Transaction(
